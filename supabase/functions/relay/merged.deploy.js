@@ -194,7 +194,8 @@ function makeHandler({db,storage,sendEmail,config,clock=Date.now}){
     const j=await readJSON(req);
     if(j.action==='mail_claim'){
      const quota=Number.isFinite(j.script_quota)?Math.max(0,Math.min(100,Math.floor(j.script_quota))):0;
-     const items=await db.rpc('rb_mail_claim',{p_limit:10,p_script_quota:quota});
+     const v2=j.mailer_version===2;
+     const items=await db.rpc(v2?'rb_mail_claim_v2':'rb_mail_claim',{p_limit:10,p_script_quota:quota,...(v2?{p_enable_cc:true}:{})});
      return json({items:items||[]});
     }
     if(j.action==='mail_ack'){
