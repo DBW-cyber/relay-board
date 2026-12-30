@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+.supabase/
+supabase/.temp/
+*.private.json
+bootstrap.private.sql
+node_modules/
+.DS_Store
