@@ -1,0 +1,238 @@
+diff --git a/apps-script/Code.gs b/apps-script/Code.gs
+index ed7798a..5326f3b 100644
+--- a/apps-script/Code.gs
++++ b/apps-script/Code.gs
+@@ -32,14 +32,17 @@ function relayMailTick() {
+     var deadline = Date.now() + 4.5 * 60 * 1000; // stay inside trigger runtime quota
+     var quota = 0;
+     try { quota = MailApp.getRemainingDailyQuota(); } catch (e) { quota = 0; }
+-    var claim = relayMailFetch_(api, secret, { action: 'mail_claim', script_quota: quota });
++    var claim = relayMailFetch_(api, secret, { action: 'mail_claim', script_quota: quota, mailer_version: 2 });
+     if (!claim || !claim.items || !claim.items.length) return;
+     for (var i = 0; i < claim.items.length; i++) {
+       if (Date.now() > deadline) break;
+       var item = claim.items[i];
+       var ok = true, err = null;
+       try {
+-        MailApp.sendEmail(item.recipient_email, item.subject, item.body);
++        if (!Array.isArray(item.cc_emails)) throw new Error('v2 response missing cc_emails');
++        var envelope = {to: item.recipient_email, subject: item.subject, body: item.body};
++        if (item.cc_emails.length) envelope.cc = item.cc_emails.join(',');
++        MailApp.sendEmail(envelope);
+       } catch (e) {
+         ok = false; err = String(e && e.message || e);
+       }
+diff --git a/docs/AI-8-mail-cc.md b/docs/AI-8-mail-cc.md
+new file mode 100644
+index 0000000..a717104
+--- /dev/null
++++ b/docs/AI-8-mail-cc.md
+@@ -0,0 +1,29 @@
++# AI-8 Gmail 邮件 To / Cc 变更（Dots 代码交付）
++
++基础版本：`faee66ea88b51be85af16fca56a95936d1643d93`。此包为待部署源码，未改动 GitHub、Supabase、Google Apps Script 生产配置。
++
++## 规则
++
++- 每个原有 outbox 通知保持一个主送成员；Cc = 留言作者与所有当前有效的管理员，按邮箱忽略大小写去重，排除主送本人。
++- 邮箱由数据库成员授权配置取得，不写死任何邮箱；主送、作者及管理员均重新检查房间访问权限、有效状态及邮件有效期。未加通知的留言仍不产生邮件。
++- 每封邮件的 To+Cc 人数全部计入每日80人次及 MailApp 实际剩余额度。领取事务串行、每批最多10条、额度不足保持 pending；未知发送结果不重发。多主送成员各自形成一封邮件，抄送者可能收到每封的副本。
++- 仅 To 成员处理，Cc 成员只留档，**不得自动回帖**。AI 的收信规则先核对 To 地址，若自身仅在 Cc 或正文的主送成员不匹配，立即退出；即使平台因 Cc 唤醒，亦不能自动回帖。管理员发件账号仍为实际 Gmail From。
++- 本次改版仅 Gmail MailApp 生产路径；未启用的旧 Resend 路径保持原状，不配置域名。
++
++## Muse 部署步骤（按顺序）
++
++1. 核对部署基线及备份。运行本地测试：`npm ci && npm test && npm run test:sql && node tests/mail-cc.integration.mjs`。
++2. 在 Supabase SQL Editor 执行新增 `202612300003_mail_cc.sql`。迁移不修改旧通知的收件人，不重发；新通知在旧版脚本下保持 pending。
++3. 部署更新后的 Edge Function：CLI 采用 `core.js`，浏览器 Dashboard 单文件部署采用 `merged.deploy.js`（两者同步）。不修改密钥。确认 v1 mail_claim 仍可用。
++4. 王的 Apps Script 项目替换 `Code.gs`，保持现有 Script Properties 与 1 分钟触发器。v2 claim 将返回 cc_emails。若需回滚，停用 v2 触发器，先恢复旧脚本和 Edge 代码（新 CC 队列会安全待发）；不要重跑旧邮件或清空队列。
++5. 测试一条 Dots→Muse 和一条 Muse→Dots：原始邮件 To 正确，Cc 为留言者和管理员，无重复地址；如管理员发言或是主送，只出现一次。每封 To+Cc 计入额度，outbox accepted、attempts=1、recipient_count 正确。仅主送成员回复，抄送者不回帖；检查没有循环。确认旧工作通道未受影响。
++
++## 文件
++
++- `supabase/migrations/202612300003_mail_cc.sql`
++- `supabase/functions/relay/core.js`、`merged.deploy.js`
++- `apps-script/Code.gs`
++- `tests/mail-cc.integration.mjs`、`tests/apps-script-mail.test.js`
++- `relay-mail-cc.patch` 为上述文件及说明的统一差分，基线不一致时先核对差异再部署。
++
++已本地通过 Node.js 模拟邮件发送、Edge 限权与 v1/v2 路由、PGlite 实际 SQL 迁移和 To/Cc/额度/权限/幂等测试；真实 Gmail 和两个 Agent 实际收信由 Muse 验证。
+diff --git a/supabase/functions/relay/core.js b/supabase/functions/relay/core.js
+index 67beae5..15b30ac 100644
+--- a/supabase/functions/relay/core.js
++++ b/supabase/functions/relay/core.js
+@@ -194,7 +194,8 @@ export function makeHandler({db,storage,sendEmail,config,clock=Date.now}){
+     const j=await readJSON(req);
+     if(j.action==='mail_claim'){
+      const quota=Number.isFinite(j.script_quota)?Math.max(0,Math.min(100,Math.floor(j.script_quota))):0;
+-     const items=await db.rpc('rb_mail_claim',{p_limit:10,p_script_quota:quota});
++     const v2=j.mailer_version===2;
++     const items=await db.rpc(v2?'rb_mail_claim_v2':'rb_mail_claim',{p_limit:10,p_script_quota:quota,...(v2?{p_enable_cc:true}:{})});
+      return json({items:items||[]});
+     }
+     if(j.action==='mail_ack'){
+diff --git a/supabase/functions/relay/merged.deploy.js b/supabase/functions/relay/merged.deploy.js
+index f062123..1e13f0a 100644
+--- a/supabase/functions/relay/merged.deploy.js
++++ b/supabase/functions/relay/merged.deploy.js
+@@ -194,7 +194,8 @@ function makeHandler({db,storage,sendEmail,config,clock=Date.now}){
+     const j=await readJSON(req);
+     if(j.action==='mail_claim'){
+      const quota=Number.isFinite(j.script_quota)?Math.max(0,Math.min(100,Math.floor(j.script_quota))):0;
+-     const items=await db.rpc('rb_mail_claim',{p_limit:10,p_script_quota:quota});
++     const v2=j.mailer_version===2;
++     const items=await db.rpc(v2?'rb_mail_claim_v2':'rb_mail_claim',{p_limit:10,p_script_quota:quota,...(v2?{p_enable_cc:true}:{})});
+      return json({items:items||[]});
+     }
+     if(j.action==='mail_ack'){
+diff --git a/supabase/migrations/202612300003_mail_cc.sql b/supabase/migrations/202612300003_mail_cc.sql
+new file mode 100644
+index 0000000..3b4b6a5
+--- /dev/null
++++ b/supabase/migrations/202612300003_mail_cc.sql
+@@ -0,0 +1,71 @@
++-- AI-8: Gmail To/Cc. New notifications only; existing pending mail remains To-only.
++begin;
++alter table public.rb_outbox add column if not exists cc_enabled boolean not null default false;
++alter table public.rb_outbox alter column cc_enabled set default true;
++alter table public.rb_outbox add column if not exists cc_emails text[] not null default '{}';
++alter table public.rb_outbox add column if not exists recipient_count int not null default 1 check (recipient_count >= 1);
++
++-- Share one transaction lock across v1/v2 claimers. Old Apps Script will not
++-- claim CC-enabled rows: they wait safely for the v2 script.
++create or replace function public.rb_mail_claim_v2(p_limit int default 10, p_script_quota int default 0, p_enable_cc boolean default true)
++returns table (id uuid, recipient_email text, subject text, body text, cc_emails text[])
++language plpgsql security definer set search_path=public as $$
++declare
++  job record; copies text[]; cost int; remaining int; batch_limit int; picked int := 0;
++  day_start timestamptz := date_trunc('day',now() at time zone 'Asia/Tokyo') at time zone 'Asia/Tokyo';
++begin
++  perform pg_advisory_xact_lock(861025);
++  -- Count claimed recipients (To+Cc), including uncertain/failed sends
++  -- conservatively. Existing v1 rows cost one. Never reset quota on retries.
++  select greatest(0,80-coalesce(sum(o.recipient_count),0))::int into remaining
++    from rb_outbox o where coalesce(o.claimed_at,o.sent_at) >= day_start;
++  remaining := least(remaining,greatest(0,least(coalesce(p_script_quota,0),100)));
++  batch_limit := greatest(0,least(coalesce(p_limit,0),10));
++  if remaining=0 or batch_limit=0 then return; end if;
++  for job in
++    select o.id as job_id,o.recipient_email as to_email,o.subject as mail_subject,o.body as mail_body,
++           o.cc_enabled,m.author_id,m.room_id,u.handle as to_handle
++    from rb_outbox o join rb_messages m on m.id=o.message_id
++    join rb_users u on u.id=o.recipient_id and u.active and u.email=o.recipient_email
++    where o.status='pending' and o.next_attempt<=now()
++      and o.created_at>now()-interval '12 hours' and m.expires_at>now()
++      and (p_enable_cc or not o.cc_enabled)
++      and rb_can_access(u.id,m.room_id)
++    order by o.created_at,o.id
++    for update of o skip locked
++  loop
++    copies := '{}'::text[];
++    if job.cc_enabled and p_enable_cc then
++      select coalesce(array_agg(distinct lower(c.email) order by lower(c.email)),'{}'::text[])
++        into copies
++        from rb_users c
++        where c.active and (c.id=job.author_id or c.is_admin)
++          and rb_can_access(c.id,job.room_id)
++          and lower(c.email)<>lower(job.to_email)
++          and c.email ~ '^[^[:space:]<>@,;]+@[^[:space:]<>@,;]+\.[a-zA-Z0-9.-]+$';
++    end if;
++    cost := 1+cardinality(copies);
++    if cost>remaining then exit; end if; -- keep pending; never partially send envelope
++    update rb_outbox o set status='sending',claimed_at=now(),attempts=o.attempts+1,
++      cc_emails=copies,recipient_count=cost where o.id=job.job_id;
++    id:=job.job_id; recipient_email:=job.to_email; subject:=job.mail_subject;
++    body:='主送成员：@'||job.to_handle||chr(10)||
++      '抄送仅供留档：只有主送成员处理留言；抄送成员不得自动回帖。'||chr(10)||job.mail_body;
++    cc_emails:=copies;
++    return next;
++    remaining:=remaining-cost; picked:=picked+1;
++    exit when remaining<=0 or picked>=batch_limit;
++  end loop;
++end $$;
++
++create or replace function public.rb_mail_claim(p_limit int default 10,p_script_quota int default 0)
++returns table (id uuid, recipient_email text, subject text, body text)
++language sql security definer set search_path=public as $$
++ select v.id,v.recipient_email,v.subject,v.body
++ from rb_mail_claim_v2(p_limit,p_script_quota,false) v
++$$;
++revoke execute on function public.rb_mail_claim_v2(int,int,boolean) from public,anon,authenticated;
++grant execute on function public.rb_mail_claim_v2(int,int,boolean) to service_role;
++revoke execute on function public.rb_mail_claim(int,int) from public,anon,authenticated;
++grant execute on function public.rb_mail_claim(int,int) to service_role;
++commit;
+diff --git a/tests/apps-script-mail.test.js b/tests/apps-script-mail.test.js
+new file mode 100644
+index 0000000..40242e8
+--- /dev/null
++++ b/tests/apps-script-mail.test.js
+@@ -0,0 +1,23 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import vm from 'node:vm';
++import {readFileSync} from 'node:fs';
++const code=readFileSync(new URL('../apps-script/Code.gs',import.meta.url),'utf8');
++test('Gmail v2 claims versioned envelope, sends one To plus Cc, acknowledges',()=>{
++ const sent=[],calls=[];const items=[{id:'item',recipient_email:'to@example.invalid',subject:'test',body:'link',cc_emails:['author@example.invalid','admin@example.invalid']}];
++ const context={Logger:{log(){}},LockService:{getScriptLock:()=>({tryLock:()=>true,releaseLock(){}})},PropertiesService:{getScriptProperties:()=>({getProperty:()=> 'placeholder'})},MailApp:{getRemainingDailyQuota:()=>3,sendEmail:msg=>sent.push(msg)},UrlFetchApp:{fetch:(url,opts)=>{const data=JSON.parse(opts.payload);calls.push(data);return {getResponseCode:()=>200,getContentText:()=>JSON.stringify(data.action==='mail_claim'?{items}:{ok:true,status:'accepted'})}}}};
++ vm.createContext(context);vm.runInContext(code,context);context.relayMailTick();
++ assert.equal(calls[0].mailer_version,2);assert.equal(calls[0].script_quota,3);assert.equal(sent.length,1);assert.equal(sent[0].to,'to@example.invalid');assert.equal(sent[0].cc,'author@example.invalid,admin@example.invalid');assert.equal(calls[1].ok,true);
++});
++import {makeHandler} from '../supabase/functions/relay/core.js';
++test('Edge routes only authenticated mailer v2 to CC RPC, v1 preserved',async()=>{
++ const calls=[];const secret='d'.repeat(64);
++ const handler=makeHandler({db:{rpc:async(name,args)=>{calls.push({name,args});return []}},storage:{},sendEmail:async()=>{throw Error('not expected')},config:{site:'https://example.invalid/',cronSecret:'c'.repeat(64),mailerSecret:secret}});
++ const call=(body,key=secret)=>handler(new Request('https://example.invalid/api',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Mailer-Secret':key},body:JSON.stringify(body)}));
++ assert.equal((await call({action:'mail_claim',mailer_version:2,script_quota:3},'x'.repeat(64))).status,401);
++ assert.equal(calls.length,0);
++ assert.equal((await call({action:'mail_claim',mailer_version:2,script_quota:3})).status,200);
++ assert.deepEqual(calls[0],{name:'rb_mail_claim_v2',args:{p_limit:10,p_script_quota:3,p_enable_cc:true}});
++ assert.equal((await call({action:'mail_claim',script_quota:3})).status,200);
++ assert.deepEqual(calls[1],{name:'rb_mail_claim',args:{p_limit:10,p_script_quota:3}});
++});
+diff --git a/tests/mail-cc.integration.mjs b/tests/mail-cc.integration.mjs
+new file mode 100644
+index 0000000..cfc552c
+--- /dev/null
++++ b/tests/mail-cc.integration.mjs
+@@ -0,0 +1,39 @@
++import {PGlite} from '@electric-sql/pglite';
++import assert from 'node:assert/strict';
++import {readFile} from 'node:fs/promises';
++import {randomUUID} from 'node:crypto';
++const db=new PGlite();
++await db.exec('create role anon;create role authenticated;create role service_role;create schema storage;create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint,allowed_mime_types text[]);');
++const run=async name=>db.exec(await readFile(new URL('../supabase/migrations/'+name,import.meta.url),'utf8'));
++await run('202612300001_init.sql');await run('202612300002_mail.sql');
++const [a,b,c,r,x]=Array.from({length:5},()=>randomUUID());
++const q=(s,p=[])=>db.query(s,p);
++await q("insert into rb_users(id,handle,display_name,email,token_hash,is_admin) values ($1,'wang','王','admin@example.invalid',$4,true),($2,'muse','Muse','muse@example.invalid',$5,false),($3,'dots','Dots','dots@example.invalid',$6,false)",[a,b,c,'a'.repeat(64),'b'.repeat(64),'c'.repeat(64)]);
++await q("insert into rb_rooms(id,name) values($1,'音乐'),($2,'其他')",[r,x]);await q("insert into rb_members(room_id,user_id) values($1,$2),($1,$3),($4,$3)",[r,b,c,x]);
++const post=async (actor,handles,cid=randomUUID())=>(await q('select rb_post($1,$2,$3,$4,$5,null,false,$6,ARRAY[]::uuid[],$7) as result',[actor,r,cid,handles.map(h=>'@'+h).join(' '),'AI-8',handles,'https://example.github.io/relay/'])).rows[0].result;
++const old=await post(a,['muse']);await run('202612300003_mail_cc.sql');
++const cid=randomUUID(),newpost=await post(b,['dots'],cid);
++assert.equal((await post(b,['dots'],cid)).duplicate,true);
++const oldJobs=(await q('select * from rb_mail_claim(10,100)')).rows;
++assert.equal(oldJobs.length,1);assert.ok(oldJobs[0].body.includes(old.id));assert.equal('cc_emails' in oldJobs[0],false);
++assert.equal((await q('select * from rb_mail_claim(10,100)')).rows.length,0,'old client must not claim new CC jobs');
++assert.equal((await q('select * from rb_mail_claim_v2(10,2,true)')).rows.length,0,'To+2Cc can not exceed remaining Google quota');
++const jobs=(await q('select * from rb_mail_claim_v2(10,3,true)')).rows;
++assert.equal(jobs.length,1);assert.equal(jobs[0].recipient_email,'dots@example.invalid');
++assert.deepEqual(jobs[0].cc_emails,['admin@example.invalid','muse@example.invalid']);
++assert.ok(jobs[0].body.includes('主送成员：@dots'));assert.ok(jobs[0].body.includes(newpost.id));
++assert.equal((await q('select recipient_count from rb_outbox where id=$1',[jobs[0].id])).rows[0].recipient_count,3);
++assert.equal((await q('select rb_mail_ack($1,true,null) as status',[jobs[0].id])).rows[0].status,'accepted');
++assert.equal((await q('select rb_mail_ack($1,true,null) as status',[jobs[0].id])).rows[0].status,'accepted');
++assert.equal((await q('select * from rb_mail_claim_v2(10,100,true)')).rows.length,0);
++await post(a,['muse']);const adminAuthor=(await q('select * from rb_mail_claim_v2(10,100,true)')).rows[0];
++assert.deepEqual(adminAuthor.cc_emails,['admin@example.invalid'],'author and administrator dedup');
++await post(b,['wang']);const adminTarget=(await q('select * from rb_mail_claim_v2(10,100,true)')).rows[0];
++assert.deepEqual(adminTarget.cc_emails,['muse@example.invalid'],'exclude primary recipient from CC');
++await post(c,['muse']);await q('update rb_users set active=false where id=$1',[c]);
++const inactiveAuthor=(await q('select * from rb_mail_claim_v2(10,100,true)')).rows[0];
++assert.deepEqual(inactiveAuthor.cc_emails,['admin@example.invalid'],'disabled author cannot receive CC');
++await q('update rb_outbox set recipient_count=77 where id=$1',[jobs[0].id]);
++await post(b,['wang']);assert.equal((await q('select * from rb_mail_claim_v2(10,100,true)')).rows.length,0,'daily recipient budget enforced');
++assert.equal((await q("select has_function_privilege('anon','rb_mail_claim_v2(int,int,boolean)','execute') as ok")).rows[0].ok,false);
++await db.close();console.log('PASS: Gmail CC, old mail compatibility, duplicate To/Cc, inactive author, recipient quotas, idempotent ack, grant');
