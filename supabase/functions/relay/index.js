@@ -36,5 +36,5 @@ async function sendEmail({to,subject,text,key}){
  let j;try{j=await r.json()}catch{}
  return {ok:r.ok&&typeof j?.id==='string',id:j?.id,retryable:r.status===429||r.status>=500||r.status===409,status:r.status};
 }
-const handler=makeHandler({db,storage,sendEmail,config:{site:env('RELAY_SITE_URL'),cronSecret:env('RELAY_CRON_SECRET'),allowLocal:env('RELAY_ALLOW_LOCALHOST')==='true'}});
+const handler=makeHandler({db,storage,sendEmail,config:{site:env('RELAY_SITE_URL'),cronSecret:env('RELAY_CRON_SECRET'),mailerSecret:env('MAILER_SECRET'),allowLocal:env('RELAY_ALLOW_LOCALHOST')==='true'}});
 export default {fetch:handler};
