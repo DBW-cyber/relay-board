@@ -52,7 +52,8 @@ export function makeHandler({db,storage,sendEmail,config,clock=Date.now}){
  if(!['https:','http:'].includes(site.protocol)||site.hash||site.search)throw Error('Invalid RELAY_SITE_URL');
  if(!config.cronSecret||!TOKEN.test(config.cronSecret))throw Error('Invalid RELAY_CRON_SECRET');
  const allowedOrigin=site.origin;
- const cors=(origin)=>({'Access-Control-Allow-Origin': origin===allowedOrigin?origin:(config.allowLocal&&/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin||'')?origin:allowedOrigin),'Access-Control-Allow-Headers':'content-type,x-relay-token','Access-Control-Allow-Methods':'POST,OPTIONS','Access-Control-Expose-Headers':'content-disposition','Vary':'Origin','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
+ const gmailMode=typeof config.mailerSecret==='string'&&TOKEN.test(config.mailerSecret);
+ const cors=(origin)=>({'Access-Control-Allow-Origin': origin===allowedOrigin?origin:(config.allowLocal&&/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin||'')?origin:allowedOrigin),'Access-Control-Allow-Headers':'content-type,x-relay-token,x-relay-mailer-secret','Access-Control-Allow-Methods':'POST,OPTIONS','Access-Control-Expose-Headers':'content-disposition','Vary':'Origin','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
  const auth=async(token)=>{
   if(typeof token!=='string'||!TOKEN.test(token))fail(401,'访问密钥无效');
   const hash=await sha256(token);
@@ -147,7 +148,10 @@ export function makeHandler({db,storage,sendEmail,config,clock=Date.now}){
    const handles=parseMentions(body);if(handles.length>8)fail(400,'最多 @ 8 人');
    const result=await db.rpc('rb_post',{actor:u.id,rid,cid,txt:body,tid:task,parent_id:parent,finish:j.done===true,handles,files,site:site.href});
    // Mail failure never rolls back a successfully saved message. Scheduled worker retries.
-   let mail=null;if(!result.duplicate)try{mail=await dispatch()}catch{mail={deferred:true}}
+   // Gmail mode: never let the legacy Resend dispatch touch new notifications;
+   // they stay pending for the Apps Script mailer to claim.
+   let mail=null;if(!result.duplicate&&!gmailMode)try{mail=await dispatch()}catch{mail={deferred:true}}
+   if(!result.duplicate&&gmailMode)mail={queued:'gmail'};
    return {...result,mail};
   }
   case 'admin_users': admin(u);return {users:await db.get('rb_users',{select:'id,handle,display_name,email,is_admin,active',order:'created_at.asc',limit:200})};
@@ -184,9 +188,27 @@ export function makeHandler({db,storage,sendEmail,config,clock=Date.now}){
   if(req.method==='OPTIONS')return new Response(null,{status:204,headers});
   if(req.method!=='POST')return json({error:'仅支持 POST'},405);
   try{
+   const mailerHdr=req.headers.get('x-relay-mailer-secret');
+   if(mailerHdr!==null){
+    if(!gmailMode||!equal(mailerHdr,config.mailerSecret))return json({error:'邮件密钥无效'},401);
+    const j=await readJSON(req);
+    if(j.action==='mail_claim'){
+     const quota=Number.isFinite(j.script_quota)?Math.max(0,Math.min(100,Math.floor(j.script_quota))):0;
+     const items=await db.rpc('rb_mail_claim',{p_limit:10,p_script_quota:quota});
+     return json({items:items||[]});
+    }
+    if(j.action==='mail_ack'){
+     const id=mustUUID(j.id);if(typeof j.ok!=='boolean')fail(400,'参数无效');
+     const st=await db.rpc('rb_mail_ack',{p_id:id,p_ok:j.ok,p_error:typeof j.error==='string'?j.error.slice(0,500):null});
+     if(st===null||st===undefined)fail(404,'通知不存在');
+     return json({ok:true,status:st});
+    }
+    fail(403,'邮件密钥只允许 mail_claim / mail_ack');
+   }
    const token=req.headers.get('x-relay-token')||'';
    if(equal(token,config.cronSecret)){
     const j=await readJSON(req);if(j.action!=='maintenance')fail(403,'定时密钥只允许维护');
+    if(gmailMode)return json({mail:{disabled:'gmail'},reaped:await db.rpc('rb_mail_reap_stale'),cleanup:await cleanup()});
     return json({mail:await dispatch(),cleanup:await cleanup()});
    }
    const user=await auth(token),j=await readJSON(req);
