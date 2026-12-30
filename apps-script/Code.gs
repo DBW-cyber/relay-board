@@ -18,31 +18,39 @@ function relayMailSetup() {
 }
 
 function relayMailTick() {
-  var props = PropertiesService.getScriptProperties();
-  var api = props.getProperty('RELAY_API');
-  var secret = props.getProperty('MAILER_SECRET');
-  if (!api || !secret) {
-    Logger.log('RELAY_API / MAILER_SECRET not set in Script Properties.');
-    return;
-  }
-  var deadline = Date.now() + 4.5 * 60 * 1000; // stay inside trigger runtime quota
-  var claim = relayMailFetch_(api, secret, { action: 'mail_claim' });
-  if (!claim || !claim.items || !claim.items.length) return;
-  for (var i = 0; i < claim.items.length; i++) {
-    if (Date.now() > deadline) break;
-    var item = claim.items[i];
-    var ok = true, err = null;
-    try {
-      MailApp.sendEmail(item.recipient_email, item.subject, item.body);
-    } catch (e) {
-      ok = false; err = String(e && e.message || e);
+  // Never let two ticks overlap (a slow run must not double-claim).
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) { Logger.log('tick skipped: another run holds the lock'); return; }
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var api = props.getProperty('RELAY_API');
+    var secret = props.getProperty('MAILER_SECRET');
+    if (!api || !secret) {
+      Logger.log('RELAY_API / MAILER_SECRET not set in Script Properties.');
+      return;
     }
-    try {
-      relayMailFetch_(api, secret, { action: 'mail_ack', id: item.id, ok: ok, error: err });
-    } catch (e2) {
-      // Ack lost: the server reaps stale 'sending' rows to needs_check.
-      Logger.log('ack failed for ' + item.id + ': ' + e2);
+    var deadline = Date.now() + 4.5 * 60 * 1000; // stay inside trigger runtime quota
+    var quota = 0;
+    try { quota = MailApp.getRemainingDailyQuota(); } catch (e) { quota = 0; }
+    var claim = relayMailFetch_(api, secret, { action: 'mail_claim', script_quota: quota });
+    if (!claim || !claim.items || !claim.items.length) return;
+    for (var i = 0; i < claim.items.length; i++) {
+      if (Date.now() > deadline) break;
+      var item = claim.items[i];
+      var ok = true, err = null;
+      try {
+        MailApp.sendEmail(item.recipient_email, item.subject, item.body);
+      } catch (e) {
+        ok = false; err = String(e && e.message || e);
+      }
+      // The ack MUST be explicit: a non-2xx ack is an error, never silent.
+      var ack = relayMailFetch_(api, secret, { action: 'mail_ack', id: item.id, ok: ok, error: err });
+      if (!ack || ack.ok !== true) {
+        Logger.log('ACK_ERROR id=' + item.id + ' sent=' + ok + ' ack=' + JSON.stringify(ack));
+      }
     }
+  } finally {
+    lock.releaseLock();
   }
 }
 
