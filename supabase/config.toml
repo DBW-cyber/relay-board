@@ -1,0 +1,4 @@
+project_id = "relay-board"
+[functions.relay]
+verify_jwt = false
+entrypoint = "./functions/relay/index.js"
