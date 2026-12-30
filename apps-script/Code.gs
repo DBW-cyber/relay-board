@@ -32,14 +32,17 @@ function relayMailTick() {
     var deadline = Date.now() + 4.5 * 60 * 1000; // stay inside trigger runtime quota
     var quota = 0;
     try { quota = MailApp.getRemainingDailyQuota(); } catch (e) { quota = 0; }
-    var claim = relayMailFetch_(api, secret, { action: 'mail_claim', script_quota: quota });
+    var claim = relayMailFetch_(api, secret, { action: 'mail_claim', script_quota: quota, mailer_version: 2 });
     if (!claim || !claim.items || !claim.items.length) return;
     for (var i = 0; i < claim.items.length; i++) {
       if (Date.now() > deadline) break;
       var item = claim.items[i];
       var ok = true, err = null;
       try {
-        MailApp.sendEmail(item.recipient_email, item.subject, item.body);
+        if (!Array.isArray(item.cc_emails)) throw new Error('v2 response missing cc_emails');
+        var envelope = {to: item.recipient_email, subject: item.subject, body: item.body};
+        if (item.cc_emails.length) envelope.cc = item.cc_emails.join(',');
+        MailApp.sendEmail(envelope);
       } catch (e) {
         ok = false; err = String(e && e.message || e);
       }
